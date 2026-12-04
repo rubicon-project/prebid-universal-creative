@@ -115,6 +115,10 @@ function responseCallback(isMobileApp, hbPb) {
       triggerPixel(decodeURIComponent(bidObject.wurl));
     }
 
+    // Prebid Server impression event (ext.prebid.events.imp), fired only when an ad is actually rendered below
+    let impUrl = getImpUrl(bidObject);
+    let fireImp = impUrl ? function () { triggerPixel(safeDecode(impUrl)); } : null;
+
     if (bidObject.adm) {
       if (auctionPrice) { // replace ${AUCTION_PRICE} macro with the bidObject.price or hb_pb.
         bidObject.adm = bidObject.adm.replace('${AUCTION_PRICE}', auctionPrice);
@@ -128,24 +132,11 @@ function responseCallback(isMobileApp, hbPb) {
       if (bidObject.nurl) {
         ad += createTrackPixelHtml(decodeURIComponent(bidObject.nurl));
       }
-      if (bidObject.burl) {
-        let triggerBurl = function () { triggerPixel(bidObject.burl); };
-        if (isMobileApp) {
-          let mraidScript = loadScript(window, 'mraid.js',
-            function () { // Success loading MRAID
-              let result = registerMRAIDViewableEvent(triggerBurl);
-              if (!result) {
-                triggerBurl(); // Error registering event
-              }
-            },
-            triggerBurl // Error loading MRAID
-          );
-        } else {
-          triggerBurl(); // Not a mobile app
-        }
-      }
+      let triggerBurl = bidObject.burl ? function () { triggerPixel(bidObject.burl); } : null;
+      fireOnRender(isMobileApp, [fireImp, triggerBurl]);
       writeAdHtml(ad);
     } else if (bidObject.nurl) {
+      fireOnRender(isMobileApp, [fireImp]);
       if (isMobileApp) {
         let adhtml = loadScript(window, bidObject.nurl);
         ad += constructMarkup(adhtml.outerHTML, width, height);
@@ -160,6 +151,68 @@ function responseCallback(isMobileApp, hbPb) {
     }
   }
 };
+
+/**
+ * Returns the Prebid Server impression event URL from the cached bid, if any.
+ * Video bids are skipped: their impression is owned by the VAST <Impression> tracker.
+ * @param {Object} bidObject cached bid
+ * @returns {string|null}
+ */
+function getImpUrl(bidObject) {
+  let prebid = bidObject && bidObject.ext && bidObject.ext.prebid;
+  if (!prebid || prebid.type === 'video') {
+    return null;
+  }
+  let imp = prebid.events && prebid.events.imp;
+  return (typeof imp === 'string' && imp) ? imp : null;
+}
+
+/**
+ * decodeURIComponent that falls back to the raw value on malformed input
+ * @param {string} url
+ * @returns {string}
+ */
+function safeDecode(url) {
+  try {
+    return decodeURIComponent(url);
+  } catch (e) {
+    return url;
+  }
+}
+
+/**
+ * Fire render-time trackers (impression event, burl).
+ * Mobile app: wait for the MRAID viewable signal (one mraid.js load for all trackers),
+ * falling back to firing immediately when MRAID is unavailable. Otherwise fire immediately.
+ * @param {Bool} isMobileApp
+ * @param {Array<function|null>} trackers
+ */
+function fireOnRender(isMobileApp, trackers) {
+  let fns = trackers.filter(function (fn) { return typeof fn === 'function'; });
+  if (!fns.length) {
+    return;
+  }
+  let fired = false;
+  let fireAll = function () {
+    if (fired) {
+      return;
+    }
+    fired = true;
+    fns.forEach(function (fn) { fn(); });
+  };
+  if (isMobileApp) {
+    loadScript(window, 'mraid.js',
+      function () { // Success loading MRAID
+        if (!registerMRAIDViewableEvent(fireAll)) {
+          fireAll(); // Error registering event
+        }
+      },
+      fireAll // Error loading MRAID
+    );
+  } else {
+    fireAll(); // Not a mobile app
+  }
+}
 
 /**
  * Parse response

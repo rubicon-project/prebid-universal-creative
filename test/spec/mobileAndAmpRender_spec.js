@@ -281,6 +281,201 @@ describe("renderingManager", function () {
       );
     });
   });
+
+  describe("impression event (ext.prebid.events.imp)", function () {
+    const IMP_URL = "https://pbs.example.com/event?t=imp&b=bid-1&a=1001&bidder=rubicon";
+    let sandbox;
+    let triggerPixelSpy;
+    let loadScriptStub;
+    let ucTagData;
+    let response;
+
+    function respond(body) {
+      requests[0].respond(200, {}, JSON.stringify(body));
+    }
+
+    function pixels() {
+      return triggerPixelSpy.args.map((args) => args[0]);
+    }
+
+    function mraidLoadArgs() {
+      return loadScriptStub.args.filter((args) => args[1] === "mraid.js");
+    }
+
+    beforeEach(function () {
+      sandbox = sinon.sandbox.create();
+      sandbox.stub(postscribeRender, "writeAdHtml");
+      sandbox.stub(utils, "writeAdUrl");
+      triggerPixelSpy = sandbox.stub(utils, "triggerPixel");
+      loadScriptStub = sandbox.stub(utils, "loadScript").callsFake(() => ({ outerHTML: "" }));
+      ucTagData = {
+        cacheHost: "example.com",
+        cachePath: "/path",
+        uuid: "123",
+        size: "300x250",
+      };
+      response = {
+        width: 300,
+        height: 250,
+        crid: 123,
+        adm: "ad-markup",
+        wurl: "https://test.prebidcache.wurl",
+        ext: { prebid: { type: "banner", events: { win: "https://pbs.example.com/event?t=win", imp: IMP_URL } } },
+      };
+    });
+
+    afterEach(function () {
+      sandbox.restore();
+      delete window.mraid;
+      delete window.MRAID_ENV;
+    });
+
+    describe("not a mobile app (AMP)", function () {
+      it("fires the impression event immediately, once, after wurl", function () {
+        renderAmpOrMobileAd(ucTagData);
+        respond(response);
+        expect(pixels()).to.deep.equal(["https://test.prebidcache.wurl", IMP_URL]);
+        expect(loadScriptStub.called).to.equal(false);
+      });
+
+      it("does nothing extra when the cached bid has no imp event", function () {
+        delete response.ext.prebid.events.imp;
+        renderAmpOrMobileAd(ucTagData);
+        respond(response);
+        expect(pixels()).to.deep.equal(["https://test.prebidcache.wurl"]);
+      });
+
+      it("does nothing extra when the cached bid has no ext", function () {
+        delete response.ext;
+        renderAmpOrMobileAd(ucTagData);
+        respond(response);
+        expect(pixels()).to.deep.equal(["https://test.prebidcache.wurl"]);
+      });
+
+      it("skips video bids (VAST owns the impression)", function () {
+        response.ext.prebid.type = "video";
+        renderAmpOrMobileAd(ucTagData);
+        respond(response);
+        expect(pixels()).to.deep.equal(["https://test.prebidcache.wurl"]);
+      });
+
+      it("fires for nurl-only bids", function () {
+        delete response.adm;
+        response.nurl = "https://dsp.example.com/nurl";
+        renderAmpOrMobileAd(ucTagData);
+        respond(response);
+        expect(pixels()).to.deep.equal(["https://test.prebidcache.wurl", IMP_URL]);
+      });
+
+      it("does not fire when there is nothing to render", function () {
+        delete response.adm;
+        renderAmpOrMobileAd(ucTagData);
+        respond(response);
+        expect(pixels()).to.deep.equal(["https://test.prebidcache.wurl"]);
+      });
+
+      it("fires imp and burl once each", function () {
+        response.burl = "https://dsp.example.com/burl";
+        renderAmpOrMobileAd(ucTagData);
+        respond(response);
+        expect(pixels()).to.deep.equal([
+          "https://test.prebidcache.wurl",
+          IMP_URL,
+          "https://dsp.example.com/burl",
+        ]);
+      });
+
+      it("decodes an encoded imp url like wurl", function () {
+        response.ext.prebid.events.imp = encodeURIComponent(IMP_URL);
+        renderAmpOrMobileAd(ucTagData);
+        respond(response);
+        expect(pixels()[1]).to.equal(IMP_URL);
+      });
+
+      it("falls back to the raw url when decoding fails", function () {
+        const bad = "https://pbs.example.com/event?t=imp&x=%E0%A4%A";
+        response.ext.prebid.events.imp = bad;
+        renderAmpOrMobileAd(ucTagData);
+        respond(response);
+        expect(pixels()[1]).to.equal(bad);
+      });
+    });
+
+    describe("mobile app", function () {
+      beforeEach(function () {
+        ucTagData.env = "mobile-app";
+        response.burl = "https://dsp.example.com/burl";
+      });
+
+      it("waits for MRAID and loads mraid.js once for imp and burl", function () {
+        renderAmpOrMobileAd(ucTagData);
+        respond(response);
+        expect(mraidLoadArgs().length).to.equal(1);
+        expect(pixels()).to.deep.equal(["https://test.prebidcache.wurl"]);
+      });
+
+      it("fires imp and burl when mraid.js fails to load", function () {
+        renderAmpOrMobileAd(ucTagData);
+        respond(response);
+        mraidLoadArgs()[0][3]();
+        expect(pixels()).to.deep.equal([
+          "https://test.prebidcache.wurl",
+          IMP_URL,
+          "https://dsp.example.com/burl",
+        ]);
+      });
+
+      it("fires immediately when mraid.js loads but MRAID is not available", function () {
+        renderAmpOrMobileAd(ucTagData);
+        respond(response);
+        mraidLoadArgs()[0][2]();
+        expect(pixels()).to.include(IMP_URL);
+      });
+
+      it("fires on MRAID v3 exposureChange > 0, only once", function () {
+        const listeners = {};
+        window.MRAID_ENV = { version: "3.0" };
+        window.mraid = {
+          getState: () => "default",
+          addEventListener: (ev, fn) => { listeners[ev] = fn; },
+          removeEventListener: (ev) => { delete listeners[ev]; },
+        };
+        renderAmpOrMobileAd(ucTagData);
+        respond(response);
+        mraidLoadArgs()[0][2]();
+        listeners.exposureChange(0);
+        expect(pixels()).to.not.include(IMP_URL);
+        listeners.exposureChange(50);
+        expect(listeners.exposureChange).to.equal(undefined);
+        expect(pixels().filter((url) => url === IMP_URL).length).to.equal(1);
+        expect(pixels().filter((url) => url === "https://dsp.example.com/burl").length).to.equal(1);
+      });
+
+      it("fires right away on MRAID v2 when already viewable", function () {
+        window.MRAID_ENV = { version: "2.0" };
+        window.mraid = {
+          getState: () => "default",
+          isViewable: () => true,
+          addEventListener: sinon.spy(),
+          removeEventListener: sinon.spy(),
+        };
+        renderAmpOrMobileAd(ucTagData);
+        respond(response);
+        mraidLoadArgs()[0][2]();
+        expect(pixels()).to.include(IMP_URL);
+      });
+
+      it("fires for nurl-only bids through MRAID", function () {
+        delete response.adm;
+        response.nurl = "https://dsp.example.com/nurl";
+        renderAmpOrMobileAd(ucTagData);
+        respond(response);
+        expect(mraidLoadArgs().length).to.equal(1);
+        mraidLoadArgs()[0][3]();
+        expect(pixels()).to.deep.equal(["https://test.prebidcache.wurl", IMP_URL]);
+      });
+    });
+  });
 });
 
 describe('writeAdHtml', () => {
